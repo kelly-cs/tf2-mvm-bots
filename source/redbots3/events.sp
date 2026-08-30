@@ -46,7 +46,7 @@ static void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast
 		CreateTimer(0.2, Timer_PlayerSpawn, client, TIMER_FLAG_NO_MAPCHANGE);
 	
 	//The popfile is still building this robot, so the bend waits a frame
-	if (TF2_GetClientTeam(client) == TFTeam_Blue && IsFakeClient(client))
+	if (TF2_GetClientTeam(client) == TFTeam_Blue && IsFakeClient(client) && !IsDefenderBot(client))
 		BluAssist_OnRobotSpawn(client);
 	
 	if (g_bIsDefenderBot[client])
@@ -264,6 +264,17 @@ static void Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast)
 	TFTeam team = view_as<TFTeam>(event.GetInt("team"));
 	TFTeam oldTeam = view_as<TFTeam>(event.GetInt("oldteam"));
 	bool isDisconnect = event.GetBool("disconnect");
+
+	if (client > 0 && IsFakeClient(client) && IsDefenderBot(client))
+	{
+		LogMessage("Defender recovery: %N team transition %d -> %d (disconnect %d)",
+			client, oldTeam, team, isDisconnect);
+
+		//A managed defender off RED still owns a client slot and must not become a scaled BLU robot.
+		//Retire it after the team event finishes; the normal imbalance timer replaces it.
+		if (!isDisconnect && oldTeam == TFTeam_Red && team != TFTeam_Red)
+			RequestFrame(RetireDisplacedDefender, GetClientUserId(client));
+	}
 	
 	if (!IsFakeClient(client))
 	{
@@ -292,6 +303,21 @@ static void Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast)
 		}
 #endif
 	}
+}
+
+static void RetireDisplacedDefender(int userid)
+{
+	int client = GetClientOfUserId(userid);
+
+	if (client <= 0 || !IsClientInGame(client) || !IsFakeClient(client) || !IsDefenderBot(client))
+		return;
+
+	if (TF2_GetClientTeam(client) == TFTeam_Red)
+		return;
+
+	LogMessage("Defender recovery: kicking displaced managed defender %N from team %d",
+		client, TF2_GetClientTeam(client));
+	KickClient(client, "Managed defender left RED");
 }
 
 static Action Event_MvmMissionUpdate(Event event, const char[] name, bool dontBroadcast)

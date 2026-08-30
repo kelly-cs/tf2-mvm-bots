@@ -145,6 +145,11 @@ enum struct esButtonInput
 bool g_bLateLoad;
 bool g_bBotsEnabled;
 float g_flAddingBotTime;
+static Handle m_hBotImbalanceTimer;
+static int m_iPendingDefenderAdds;
+static float m_flPendingDefenderAddsExpire;
+static float m_flNextAutomaticFillTime;
+static int m_iAutomaticFillFailures;
 float g_flNextReadyTime;
 int g_iDetonatingPlayer = -1;
 ArrayList g_adtChosenBotClasses;
@@ -605,6 +610,11 @@ public void OnMapStart()
 {
 	g_bBotsEnabled = false;
 	g_flAddingBotTime = 0.0;
+	m_hBotImbalanceTimer = null;
+	m_iPendingDefenderAdds = 0;
+	m_flPendingDefenderAddsExpire = 0.0;
+	m_flNextAutomaticFillTime = 0.0;
+	m_iAutomaticFillFailures = 0;
 	g_flNextReadyTime = 0.0;
 	g_bBotClassesLocked = false;
 	g_bAllowBotTeamRedo = false;
@@ -622,6 +632,9 @@ public void OnMapStart()
 
 public void OnClientDisconnect(int client)
 {
+	if (IsFakeClient(client) && IsDefenderBot(client))
+		LogMessage("Defender recovery: %N disconnected from team %d", client, TF2_GetClientTeam(client));
+
 	if (client == g_iPlayerForcedPref)
 		g_iPlayerForcedPref = -1;
 	
@@ -646,7 +659,18 @@ public void OnClientPutInServer(int client)
 	
 	//The name is set at tf_bot_add, so one of ours is known here, before it picks its loadout
 	if (IsDefenderBot(client))
+	{
 		TakeBotSeat(client);
+
+		if (m_iPendingDefenderAdds > 0)
+		{
+			m_iPendingDefenderAdds--;
+			LogMessage("Fill: tf_bot_add succeeded, %d request(s) still pending", m_iPendingDefenderAdds);
+
+			if (m_iPendingDefenderAdds == 0)
+				m_iAutomaticFillFailures = 0;
+		}
+	}
 
 	g_bHasUpgraded[client] = false;
 	g_bShoppedThisBreak[client] = false;
@@ -1872,7 +1896,7 @@ public Action SoundHook_General(int clients[MAXPLAYERS], int &numClients, char s
 public Action Timer_CheckBotImbalance(Handle timer)
 {
 	if (!g_bBotsEnabled)
-		return Plugin_Stop;
+		return StopBotImbalanceTimer();
 	
 	switch (redbots_manager_mode.IntValue)
 	{
@@ -1880,33 +1904,79 @@ public Action Timer_CheckBotImbalance(Handle timer)
 		{
 			//Bots are added pre-round, but we can also monitor them during the round
 			if (GameRules_GetRoundState() != RoundState_BetweenRounds && GameRules_GetRoundState() != RoundState_RoundRunning)
-				return Plugin_Stop;
+				return StopBotImbalanceTimer();
 			
 			int defenderCount = GetHumanAndDefenderBotCount(TFTeam_Red);
 			
-			if (defenderCount < redbots_manager_defender_team_size.IntValue)
-			{
-				int amount = redbots_manager_defender_team_size.IntValue - defenderCount;
-				AddBotsBasedOnLineupMode(amount);
-			}
+			TryAutomaticDefenderFill(defenderCount);
 		}
 		case MANAGER_MODE_AUTO_BOTS:
 		{
 			//Bots are added when rhe wave begins, only monitor them during the round
 			if (GameRules_GetRoundState() != RoundState_RoundRunning)
-				return Plugin_Stop;
+				return StopBotImbalanceTimer();
 			
 			int defenderCount = GetHumanAndDefenderBotCount(TFTeam_Red);
 			
-			if (defenderCount < redbots_manager_defender_team_size.IntValue)
-			{
-				int amount = redbots_manager_defender_team_size.IntValue - defenderCount;
-				AddBotsBasedOnLineupMode(amount);
-			}
+			TryAutomaticDefenderFill(defenderCount);
 		}
 	}
 	
 	return Plugin_Continue;
+}
+
+static Action StopBotImbalanceTimer()
+{
+	m_hBotImbalanceTimer = null;
+	return Plugin_Stop;
+}
+
+/* Reconcile asynchronous tf_bot_add commands before asking for more.
+
+The command does not create a client until a later frame, and the server gives no completion
+callback when it refuses one. Successful requests are consumed in OnClientPutInServer. Refused
+ones expire here, after which the manager retries at a bounded rate. */
+static void TryAutomaticDefenderFill(int defenderCount)
+{
+	float now = GetGameTime();
+
+	if (m_iPendingDefenderAdds > 0 && m_flPendingDefenderAddsExpire <= now)
+	{
+		m_iAutomaticFillFailures++;
+		float backoff = 3.0 * float(m_iAutomaticFillFailures);
+
+		if (backoff > 30.0)
+			backoff = 30.0;
+
+		LogMessage("Fill: %d tf_bot_add request(s) produced no defender; retrying in %.0f seconds",
+			m_iPendingDefenderAdds, backoff);
+		m_iPendingDefenderAdds = 0;
+		m_flNextAutomaticFillTime = now + backoff;
+	}
+
+	if (now < m_flNextAutomaticFillTime)
+		return;
+
+	int missing = redbots_manager_defender_team_size.IntValue - defenderCount - m_iPendingDefenderAdds;
+
+	if (missing < 1)
+		return;
+
+	int freeSlots = MaxClients - GetClientCount(false) - m_iPendingDefenderAdds;
+
+	if (freeSlots < 1)
+	{
+		LogMessage("Fill: RED needs %d defender(s), but all %d client slots are occupied; retrying in 5 seconds",
+			missing, MaxClients);
+		m_flNextAutomaticFillTime = now + 5.0;
+		return;
+	}
+
+	if (missing > freeSlots)
+		missing = freeSlots;
+
+	AddBotsBasedOnLineupMode(missing);
+	m_flNextAutomaticFillTime = now + 1.0;
 }
 
 public Action Timer_ForgetDetonatingPlayer(Handle timer, any data)
@@ -2287,7 +2357,8 @@ void ManageDefenderBots(bool bManage, bool bAddBots = true)
 		if (bAddBots)
 			AddBotsFromChosenTeamComposition();
 		
-		CreateTimer(1.0, Timer_CheckBotImbalance, _, TIMER_FLAG_NO_MAPCHANGE | TIMER_REPEAT);
+		if (m_hBotImbalanceTimer == null)
+			m_hBotImbalanceTimer = CreateTimer(1.0, Timer_CheckBotImbalance, _, TIMER_FLAG_NO_MAPCHANGE | TIMER_REPEAT);
 		g_bBotsEnabled = true;
 		
 		PrintToChatAll("%s Bots have been enabled.", PLUGIN_PREFIX);
@@ -2295,6 +2366,15 @@ void ManageDefenderBots(bool bManage, bool bAddBots = true)
 	else
 	{
 		g_bBotsEnabled = false;
+		m_iPendingDefenderAdds = 0;
+		m_iAutomaticFillFailures = 0;
+		m_flNextAutomaticFillTime = 0.0;
+
+		if (m_hBotImbalanceTimer != null)
+		{
+			KillTimer(m_hBotImbalanceTimer);
+			m_hBotImbalanceTimer = null;
+		}
 	}
 }
 
@@ -2773,7 +2853,15 @@ void AddDefenderTFBot(int count, char[] class, char[] team = "red", char[] diffi
 
 	//Send command as many times as needed because custom names aren't supported when adding multiple
 	for (int i = 0; i < count; i++)
+	{
+		if (StrEqual(team, "red", false))
+		{
+			m_iPendingDefenderAdds++;
+			m_flPendingDefenderAddsExpire = GetGameTime() + 3.0;
+		}
+
 		ServerCommand("tf_bot_add %d %s %s %s %s %s", 1, allowed, team, difficulty, quotaManaged ? "" : "noquota", TFBOT_IDENTITY_NAME);
+	}
 }
 
 //A blacklisted class becomes a random class that is not, so every path that adds a bot obeys the list
